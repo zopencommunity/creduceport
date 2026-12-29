@@ -3,4 +3,9 @@ log.DEV/
 log.STABLE/
 build/
 install/
-creduce/
+.pip-cache/
+.zoslib_hooks/
+
+# Ignore source directories created by zopen-build
+creduce-*/
+llvm-project/
