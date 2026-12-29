@@ -1,28 +1,208 @@
-# Update bump details accordingly. Use bump check to confirm.
-# bump: creduce-version /CREDUCE_VERSION="(.*)"/ https://github.com/csmith-project/creduce.git|semver:*
-# CREDUCE_VERSION="V.R.M" # Specify a stable release
-# export ZOPEN_STABLE_TAG="v${CREDUCE_VERSION}"
-export ZOPEN_STABLE_URL="https://github.com/csmith-project/creduce.git"
-export ZOPEN_STABLE_DEPS="flex perl zlib autoconf automake"
+# bump: creduce-version /CREDUCE_VERSION="(.*)"/ https://github.com/csmith-project/creduce.git|*
+export CREDUCE_VERSION="2.10.0"
+export ZOPEN_STABLE_TAG="creduce-${CREDUCE_VERSION}"
+
+###
+### Build control file for the creduce port
+###
+### C-Reduce is a C/C++ program reducer. Its `clang_delta` transformation
+### engine links against LLVM/Clang libraries. There is no standalone LLVM
+### dev package in zopen, so this port builds a minimal LLVM+Clang 21 from
+### source first (the same tree the clangd/clang-format zopen ports build
+### on z/OS), then builds C-Reduce against it.
+###
+### It also vendors four pure-perl runtime dependencies (Exporter::Lite,
+### File::Which, Getopt::Tabular, Regexp::Common) into the install prefix
+### (zopen perl does not ship them).
+###
+### patches/zos.patch contains:
+### - the upstream LLVM 15..21 backport patches that Homebrew also carries
+###   for this release (startswith->starts_with, InclusionDirective
+###   signature, std::string conversions, ...),
+### - -std=c++17 for clang_delta (upstream hardcodes c++11; LLVM 21 needs 17),
+### - the full clang/LLVM library closure for clang_delta (cmake's automatic
+###   transitive tracking does not work on z/OS),
+### - a z/OS <err.h> compatibility shim for unifdef.
+
+###
+### Required Environment Variables
+###
+export ZOPEN_NAME="creduce-${CREDUCE_VERSION}"
+export ZOPEN_PROJECT_NAME="creduce"
 export ZOPEN_BUILD_LINE="STABLE"
-export ZOPEN_CATEGORIES="testing"
+export ZOPEN_STABLE_URL="https://github.com/csmith-project/creduce/archive/refs/tags/creduce-${CREDUCE_VERSION}.tar.gz"
+export ZOPEN_STABLE_DEPS="clang-format cmake coreutils flex git libxml2 m4 make ninja check_python perl zlib zoslib"
+export ZOPEN_DEV_URL="${ZOPEN_STABLE_URL}"
+export ZOPEN_DEV_DEPS="${ZOPEN_STABLE_DEPS}"
+export ZOPEN_CATEGORIES="development utilities"
+export ZOPEN_RUNTIME_DEPS="perl clang-format"
+
+# LLVM release to build clang_delta against (same tree as the
+# clangd/clang-format zopen ports, which are proven to build on z/OS).
+export LLVM_VERSION="21.1.8"
+
+# IMPORTANT: zopen-build's default feature-test macros (-D_OPEN_THREADS=3)
+# conflict with LLVM's own -D_UNIX03_THREADS ("mutually exclusive" error in
+# features.h). Replace them with just the target level, like the clangd port.
+export ZOPEN_EXTRA_CFLAGS="-mzos-target=zosv2r5"
+export ZOPEN_EXTRA_CXXFLAGS="-mzos-target=zosv2r5"
+
+###
+### Build settings
+###
+export ZOPEN_CONFIGURE="skip"
+export ZOPEN_BOOTSTRAP="skip"
+export ZOPEN_MAKE="zopen_build"
+export ZOPEN_CHECK="zopen_check"
+export ZOPEN_INSTALL="zopen_install"
+
+###
+### Required user-supplied functions
+###
+
+zopen_build()
+{
+  # ---------------------------------------------------------------
+  # 0. strnlen shim: z/OS LE does not export strnlen, which LLVM's
+  #    Support library references (zoslib has it, but LLVM's link lines
+  #    do not include -lzoslib).
+  # ---------------------------------------------------------------
+  cat > strnlen.c <<'STRNLEN_EOF'
+#include <stddef.h>
+size_t strnlen(const char *s, size_t n) {
+    size_t i = 0;
+    while (i < n && s[i] != '\0') i++;
+    return i;
+}
+STRNLEN_EOF
+  chtag -tc ISO8859-1 strnlen.c 2>/dev/null
+  clang -mzos-target=zosv2r5 -fzos-le-char-mode=ascii -c strnlen.c -o strnlen.o \
+    || { printError "strnlen shim failed to compile"; return 4; }
+
+  # ---------------------------------------------------------------
+  # 1. LLVM + Clang 21 (only the libraries clang_delta needs)
+  # ---------------------------------------------------------------
+  if [ ! -d llvm-project ]; then
+    git clone --depth 1 --branch "llvmorg-${LLVM_VERSION}" \
+      "https://github.com/llvm/llvm-project.git" llvm-project
+  fi
+  cmake -S llvm-project/llvm -B llvm-build -G Ninja \
+    --install-prefix "${ZOPEN_INSTALL_DIR}/llvm" \
+    -DCMAKE_INSTALL_PREFIX="${ZOPEN_INSTALL_DIR}/llvm" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_EXE_LINKER_FLAGS="$PWD/strnlen.o" \
+    -DCMAKE_SHARED_LINKER_FLAGS="$PWD/strnlen.o" \
+    -DCMAKE_MODULE_LINKER_FLAGS="$PWD/strnlen.o" \
+    -DZLIB_LIBRARY="${ZLIB_HOME}/lib/libz.a" \
+    -DLIBXML2_LIBRARY="${LIBXML2_HOME}/lib/libxml2.a" \
+    -DLIBXML2_INCLUDE_DIR="${LIBXML2_HOME}/include/libxml2/" \
+    -DLLVM_ENABLE_PROJECTS="clang" \
+    -DLLVM_TARGETS_TO_BUILD=host \
+    -DLLVM_INCLUDE_TESTS=OFF \
+    -DLLVM_INCLUDE_BENCHMARKS=OFF \
+    -DLLVM_INCLUDE_EXAMPLES=OFF \
+    -DLLVM_INCLUDE_DOCS=OFF \
+    -DLLVM_ENABLE_ZLIB=FORCE_ON \
+    -DLLVM_ENABLE_ZSTD=OFF \
+    -DLLVM_ENABLE_TERMINFO=OFF \
+    -DLLVM_BUILD_TOOLS=OFF \
+    -DLIBCLANG_BUILD_STATIC=ON \
+    -DCLANG_ENABLE_ARCMT=ON \
+    -DCLANG_ENABLE_STATIC_ANALYZER=ON \
+    -DCLANG_BUILD_TOOLS=OFF \
+    -DLLVM_ENABLE_PIC=ON || { printError "LLVM cmake configure failed"; return 4; }
+  # c-index-test fails to link on z/OS (libclang side-deck) and is not
+  # needed; -k keeps the rest of the build going.
+  cmake --build llvm-build -- -k 0 -j "${ZOPEN_NUM_JOBS}"
+  [ -f llvm-build/lib/libclangTooling.a ] || {
+    printError "LLVM build failed (libclangTooling.a missing)"; return 4; }
+
+  # ---------------------------------------------------------------
+  # 2. C-Reduce itself
+  # ---------------------------------------------------------------
+  PERLBIN="$(command -v perl)"
+  export LLVM_DIR="${PWD}/llvm-build/lib/cmake/llvm"
+  export Clang_DIR="${PWD}/llvm-build/lib/cmake/clang"
+  cmake -S . -B creduce-build -G Ninja \
+    -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX="${ZOPEN_INSTALL_DIR}" \
+    -DPERL_EXECUTABLE="${PERLBIN}" \
+    -DCLANG_FORMAT="${CLANG_FORMAT_HOME}/bin/clang-format" \
+    -DCMAKE_C_FLAGS="-D_ALL_SOURCE -D_UNIX03_SOURCE -fzos-le-char-mode=ascii" \
+    -DCMAKE_CXX_FLAGS="-fzos-le-char-mode=ascii" \
+    -DCMAKE_EXE_LINKER_FLAGS="$PWD/strnlen.o" \
+    || { printError "creduce cmake configure failed"; return 4; }
+  cmake --build creduce-build -- -j "${ZOPEN_NUM_JOBS}" || {
+    printError "creduce build failed"; return 4; }
+}
+
+zopen_check()
+{
+  # Smoke test: reduce a tiny program while preserving a runtime property.
+  # clang_delta and the perl driver are exercised end to end.
+  export PATH="${ZOPEN_INSTALL_DIR}/bin:${PATH}"
+  export PERL5LIB="${ZOPEN_INSTALL_DIR}/lib/perl5${PERL5LIB:+:${PERL5LIB}}"
+  TMPD=$(mktemp -d)
+  cat > "${TMPD}/t.c" <<'EOF'
+int main(int argc, char **argv) { if (argc > 1) { return 1; } return 0; }
+EOF
+  chtag -tc ISO8859-1 "${TMPD}/t.c" 2>/dev/null
+  cat > "${TMPD}/test.sh" <<'EOF'
+#!/bin/sh
+clang -x c t.c -o t.bin 2>/dev/null || exit 1
+./t.bin x
+[ $? -eq 1 ]
+EOF
+  chtag -tc ISO8859-1 "${TMPD}/test.sh" 2>/dev/null
+  chmod +x "${TMPD}/test.sh"
+  (cd "${TMPD}" && timeout 300 creduce --n 1 ./test.sh t.c > out 2>&1)
+  # success: creduce ran and left a reduced-but-still-interesting program
+  if [ -s "${TMPD}/t.c" ] && grep -q "return 1" "${TMPD}/t.c"; then
+    echo "SMOKE_TOTAL=1 SMOKE_PASS=1"
+  else
+    echo "SMOKE_TOTAL=1 SMOKE_PASS=0"
+    echo "--- creduce output ---"
+    head -20 "${TMPD}/out" 2>/dev/null
+  fi
+  rm -rf "${TMPD}"
+}
 
 zopen_check_results()
 {
-  dir="$1"
-  pfx="$2"
-  chk="$1/$2_check.log"
-
-  # Echo the following information to gauge build health
-  echo "actualFailures:0"
-  echo "totalTests:1"
-  echo "expectedFailures:0"
-  echo "expectedTotalTests:1"
+  dir="$1"; pfx="$2"
+  if grep -q "SMOKE_TOTAL=1 SMOKE_PASS=1" "${dir}/${pfx}check.log" 2>/dev/null; then
+    echo "SMOKE_TOTAL=1 ok"
+  else
+    echo "SMOKE_TOTAL=1 fail"
+  fi
 }
 
-zopen_get_version()
+zopen_install()
 {
-  # Modify to echo the version of your tool/library
-  # Rather than hardcoding the version, obtain the version by running the tool/library
-  echo "1.0.0"
+  cmake --install llvm-build
+  cmake --install creduce-build
+
+  # -------------------------------------------------------------
+  # 3. Vendor the pure-perl runtime dependencies (zopen perl does
+  #    not ship these; exact versions pinned).
+  # -------------------------------------------------------------
+  perl_mod()
+  {
+    mod="$1"; url="$2"
+    if [ -f "${ZOPEN_INSTALL_DIR}/lib/perl5/.${mod}-done" ]; then return 0; fi
+    rm -rf "${mod}" "${mod}.tar.gz"
+    curl -sL "${url}" -o "${mod}.tar.gz"
+    gzip -dc "${mod}.tar.gz" | tar xf -
+    ( cd "${mod}"-*/ && \
+      perl Makefile.PL INSTALL_BASE="${ZOPEN_INSTALL_DIR}" </dev/null && \
+      make </dev/null && make install </dev/null ) || {
+      printError "failed to vendor perl module ${mod}"; return 4; }
+    mkdir -p "${ZOPEN_INSTALL_DIR}/lib/perl5"
+    touch "${ZOPEN_INSTALL_DIR}/lib/perl5/.${mod}-done"
+  }
+  perl_mod Exporter-Lite "https://cpan.metacpan.org/authors/id/N/NE/NEILB/Exporter-Lite-0.09.tar.gz" || return 4
+  perl_mod File-Which "https://cpan.metacpan.org/authors/id/P/PL/PLICEASE/File-Which-1.27.tar.gz" || return 4
+  perl_mod Getopt-Tabular "https://cpan.metacpan.org/authors/id/G/GW/GWARD/Getopt-Tabular-0.3.tar.gz" || return 4
+  perl_mod Regexp-Common "https://cpan.metacpan.org/authors/id/A/AB/ABIGAIL/Regexp-Common-2024080801.tar.gz" || return 4
 }

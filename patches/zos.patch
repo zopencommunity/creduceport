@@ -1,0 +1,1316 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 7dcc036..bd514cb 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -35,6 +35,18 @@ endif()
+ find_package(Clang REQUIRED CONFIG NO_CMAKE_BUILDS_PATH)
+ message(STATUS "Using ClangConfig.cmake in ${Clang_DIR}")
+ 
++# Enable appropriate C++ standard based on LLVM version
++if(LLVM_VERSION_MAJOR LESS 10)
++  set(CMAKE_CXX_STANDARD 11)
++elseif(LLVM_VERSION_MAJOR LESS 16)
++  set(CMAKE_CXX_STANDARD 14)
++else()
++  set(CMAKE_CXX_STANDARD 17)
++endif()
++# Make sure compiler appropriate C++ flags are added
++set(CMAKE_CXX_STANDARD_REQUIRED True)
++set(CMAKE_CXX_EXTENSIONS OFF)
++
+ # Locate Perl and check its version.
+ #
+ include(FindPerl)
+diff --git a/clang_delta/CMakeLists.txt b/clang_delta/CMakeLists.txt
+index a94ec0d..ccb70c7 100644
+--- a/clang_delta/CMakeLists.txt
++++ b/clang_delta/CMakeLists.txt
+@@ -83,28 +83,53 @@ llvm_map_components_to_libnames(LLVM_LIBS
+   passes
+   profiledata
+   support
++  core
++  mc
++  bitreader
++  bitwriter
++  remarks
++  bitstreamreader
++  binaryformat
++  targetparser
++  debuginfodwarf
++  symbolize
++  object
++  textapi
++  frontendopenmp
++  windowsdriver
++  demangle
+ )
+ 
+-set(CLANG_LIBS
+-  clangStaticAnalyzerFrontend
+-  clangStaticAnalyzerCheckers
+-  clangStaticAnalyzerCore
+-  clangFrontendTool
+-  clangFrontend
+-  clangDriver
+-  clangSerialization
+-  clangCodeGen
+-  clangParse
+-  clangSema
+-  clangAnalysis
+-  clangRewriteFrontend
+-  clangRewrite
+-  clangAST
+-  clangBasic
+-  clangEdit
+-  clangLex
+-  clangARCMigrate
+-)
++if (${LLVM_LINK_LLVM_DYLIB})
++  # z/OS: libLLVM.so is not supported on z/OS; libclang-cpp.so bundles
++  # the clang and LLVM code, so linking it alone is sufficient.
++  set(CLANG_LIBS
++    clang-cpp
++  )
++else()
++  # z/OS: cmake's automatic transitive library tracking does not add the
++  # needed libraries on this platform, so list the full closure explicitly.
++  set(CLANG_LIBS
++    clangTooling
++    clangToolingCore
++    clangToolingInclusions
++    clangFrontend
++    clangSerialization
++    clangDriver
++    clangParse
++    clangSema
++    clangEdit
++    clangAnalysis
++    clangASTMatchers
++    clangAST
++    clangBasic
++    clangLex
++    clangRewrite
++    clangFormat
++    clangSupport
++    ${LLVM_LIBS}
++  )
++endif()
+ 
+ add_executable(clang_delta
+   ${CMAKE_BINARY_DIR}/config.h
+diff --git a/clang_delta/CommonRenameClassRewriteVisitor.h b/clang_delta/CommonRenameClassRewriteVisitor.h
+index 775a7b0..9148a75 100644
+--- a/clang_delta/CommonRenameClassRewriteVisitor.h
++++ b/clang_delta/CommonRenameClassRewriteVisitor.h
+@@ -98,7 +98,7 @@ bool CommonRenameClassRewriteVisitor<T>::VisitUsingDecl(UsingDecl *D)
+     return true;
+ 
+   IdentifierInfo *IdInfo = DeclName.getAsIdentifierInfo();
+-  std::string IdName = IdInfo->getName();
++  std::string IdName = IdInfo->getName().str();
+   std::string Name;
+   if (getNewNameByName(IdName, Name)) {
+     SourceLocation LocStart = NameInfo.getBeginLoc();
+@@ -144,11 +144,7 @@ bool CommonRenameClassRewriteVisitor<T>::
+ 
+   std::string Name;
+   if (getNewName(CXXRD, Name)) {
+-    const TypeSourceInfo *TyInfo = D->getTypeAsWritten();
+-    if (!TyInfo)
+-      return true;
+-    TypeLoc TyLoc = TyInfo->getTypeLoc();
+-    SourceLocation LocStart = TyLoc.getBeginLoc();
++    SourceLocation LocStart = D->getLocation();
+     TransAssert(LocStart.isValid() && "Invalid Location!");
+     TheRewriter->ReplaceText(LocStart, CXXRD->getNameAsString().size(), Name);
+   }
+@@ -331,8 +327,12 @@ template<typename T> bool CommonRenameClassRewriteVisitor<T>::
+     dyn_cast<DependentTemplateSpecializationType>(Ty);
+   TransAssert(DTST && "Bad DependentTemplateSpecializationType!");
+ 
++#if LLVM_VERSION_MAJOR >= 21
++  const IdentifierInfo *IdInfo = DTST->getDependentTemplateName().getName().getIdentifier();
++#else
+   const IdentifierInfo *IdInfo = DTST->getIdentifier();
+-  std::string IdName = IdInfo->getName();
++#endif
++  std::string IdName = IdInfo->getName().str();
+   std::string Name;
+   if (getNewNameByName(IdName, Name)) {
+     SourceLocation LocStart = DTSLoc.getTemplateNameLoc();
+@@ -413,8 +413,7 @@ bool CommonRenameClassRewriteVisitor<T>::TraverseTemplateArgumentLoc(
+     return getDerived().TraverseStmt(ArgLoc.getSourceExpression());
+ 
+   case TemplateArgument::Pack:
+-    return getDerived().TraverseTemplateArguments(Arg.pack_begin(),
+-                                                  Arg.pack_size());
++    return getDerived().TraverseTemplateArguments(Arg);
+   }
+ 
+   return true;
+diff --git a/clang_delta/ExpressionDetector.cpp b/clang_delta/ExpressionDetector.cpp
+index 06a31c8..22bdfcf 100644
+--- a/clang_delta/ExpressionDetector.cpp
++++ b/clang_delta/ExpressionDetector.cpp
+@@ -62,9 +62,10 @@ public:
+   virtual void InclusionDirective(SourceLocation HashLoc,
+                           const Token &IncludeTok,
+                           StringRef FileName, bool IsAngled,
+-                          CharSourceRange FilenameRange, const FileEntry *File,
++                          CharSourceRange FilenameRange, OptionalFileEntryRef File,
+                           StringRef SearchPath, StringRef RelativePath,
+-                          const Module *Imported,
++                          const Module *SuggestedModule,
++                          bool ModuleImported,
+                           SrcMgr::CharacteristicKind FileType) override;
+ 
+ private:
+@@ -82,10 +83,11 @@ void IncludesPPCallbacks::InclusionDirective(SourceLocation HashLoc,
+                                              StringRef FileName,
+                                             bool /*IsAngled*/,
+                                              CharSourceRange /*FilenameRange*/,
+-                                             const FileEntry * /*File*/,
++                                             OptionalFileEntryRef /*File*/,
+                                              StringRef /*SearchPath*/,
+                                              StringRef /*RelativePath*/,
+-                                             const Module * /*Imported*/,
++                                             const Module * /*SuggestedModule*/,
++                                             bool /*ModuleImported*/,
+                                              SrcMgr::CharacteristicKind /*FileType*/)
+ {
+   if (!SrcManager.isInMainFile(HashLoc))
+@@ -118,7 +120,11 @@ bool LocalTmpVarCollector::VisitDeclRefExpr(DeclRefExpr *DRE)
+   const VarDecl *VD = dyn_cast<VarDecl>(DRE->getDecl());
+   if (!VD)
+     return true;
++#if LLVM_VERSION_MAJOR >= 19
++  if (VD->getName().starts_with(Prefix))
++#else
+   if (VD->getName().startswith(Prefix))
++#endif
+     TmpVars.push_back(VD);
+   return true;
+ }
+@@ -363,7 +369,11 @@ void ExpressionDetector::addOneTempVar(const VarDecl *VD)
+ {
+   if (!VD)
+     return;
++#if LLVM_VERSION_MAJOR >= 19
++  if (!VD->getName().starts_with(TmpVarNamePrefix))
++#else
+   if (!VD->getName().startswith(TmpVarNamePrefix))
++#endif
+     return;
+   if (const Expr *E = VD->getInit())
+     ProcessedExprs[VD] = E->IgnoreParenImpCasts();
+@@ -374,9 +384,15 @@ bool ExpressionDetector::refToTmpVar(const NamedDecl *ND)
+   StringRef Name = ND->getName();
+   // We don't want to repeatly replace temporary variables
+   // __creduce_expr_tmp_xxx, __creduce_printed_yy and __creduce_checked_zzz.
++#if LLVM_VERSION_MAJOR >= 19
++  return Name.starts_with(TmpVarNamePrefix) ||
++         Name.starts_with(PrintedVarNamePrefix) ||
++         Name.starts_with(CheckedVarNamePrefix);
++#else
+   return Name.startswith(TmpVarNamePrefix) ||
+          Name.startswith(PrintedVarNamePrefix) ||
+          Name.startswith(CheckedVarNamePrefix);
++#endif
+ }
+ 
+ // Reference: IdenticalExprChecker.cpp from Clang
+@@ -524,8 +540,13 @@ bool ExpressionDetector::isValidExpr(Stmt *S, const Expr *E)
+       if (const DeclRefExpr *SubE =
+           dyn_cast<DeclRefExpr>(UO->getSubExpr()->IgnoreParenCasts())) {
+         StringRef SubEName = SubE->getDecl()->getName();
++#if LLVM_VERSION_MAJOR >= 19
++        if (SubEName.starts_with(PrintedVarNamePrefix) ||
++            SubEName.starts_with(CheckedVarNamePrefix))
++#else
+         if (SubEName.startswith(PrintedVarNamePrefix) ||
+             SubEName.startswith(CheckedVarNamePrefix))
++#endif
+           return false;
+       }
+     }
+@@ -541,7 +562,11 @@ bool ExpressionDetector::isValidExpr(Stmt *S, const Expr *E)
+       bool IsLit = SC == Stmt::IntegerLiteralClass ||
+                    SC == Stmt::FloatingLiteralClass;
+       if (IsLit && DRE &&
++#if LLVM_VERSION_MAJOR >= 19
++          DRE->getDecl()->getName().starts_with(TmpVarNamePrefix) &&
++#else
+           DRE->getDecl()->getName().startswith(TmpVarNamePrefix) &&
++#endif
+           S->getStmtClass() == Stmt::IfStmtClass) {
+         return false;
+       }
+diff --git a/clang_delta/Makefile.am b/clang_delta/Makefile.am
+index 8f0c5f7..b32c09d 100644
+--- a/clang_delta/Makefile.am
++++ b/clang_delta/Makefile.am
+@@ -127,13 +127,7 @@ clang_delta_CXXFLAGS = \
+ # In LLVM 3.5, `llvm-config --ldflags' does not contain the list of system
+ # libraries.  So probably, we could move `LLVMLDFLAGS' back to the definition
+ # of `clang_delta_LDFLAGS'.  I'll do that later.
+-clang_delta_LDADD = \
+-	-lclangStaticAnalyzerFrontend -lclangStaticAnalyzerCheckers \
+-	-lclangStaticAnalyzerCore \
+-	-lclangFrontendTool -lclangFrontend -lclangDriver -lclangSerialization \
+-	-lclangCodeGen -lclangParse -lclangSema -lclangAnalysis \
+-	-lclangRewriteFrontend -lclangRewrite -lclangAST -lclangBasic -lclangEdit -lclangLex \
+-	-lclangARCMigrate \
++clang_delta_LDADD = -lclang-cpp \
+ 	$(LLVMLIBS) \
+ 	$(CLANG_LDFLAGS) \
+ 	$(LLVMLDFLAGS)
+diff --git a/clang_delta/Makefile.in b/clang_delta/Makefile.in
+index 29e3480..537af7e 100644
+--- a/clang_delta/Makefile.in
++++ b/clang_delta/Makefile.in
+@@ -575,12 +575,7 @@ clang_delta_CXXFLAGS = \
+ # libraries.  So probably, we could move `LLVMLDFLAGS' back to the definition
+ # of `clang_delta_LDFLAGS'.  I'll do that later.
+ clang_delta_LDADD = \
+-	-lclangStaticAnalyzerFrontend -lclangStaticAnalyzerCheckers \
+-	-lclangStaticAnalyzerCore \
+-	-lclangFrontendTool -lclangFrontend -lclangDriver -lclangSerialization \
+-	-lclangCodeGen -lclangParse -lclangSema -lclangAnalysis \
+-	-lclangRewriteFrontend -lclangRewrite -lclangAST -lclangBasic -lclangEdit -lclangLex \
+-	-lclangARCMigrate \
++	-lclang-cpp \
+ 	$(LLVMLIBS) \
+ 	$(CLANG_LDFLAGS) \
+ 	$(LLVMLDFLAGS)
+diff --git a/clang_delta/RemoveNamespace.cpp b/clang_delta/RemoveNamespace.cpp
+index 216657e..1bc8da3 100644
+--- a/clang_delta/RemoveNamespace.cpp
++++ b/clang_delta/RemoveNamespace.cpp
+@@ -348,12 +348,19 @@ bool RemoveNamespaceRewriteVisitor::VisitDeclRefExpr(DeclRefExpr *DRE)
+   }
+ 
+   const ValueDecl *OrigDecl = DRE->getDecl();
++
+   if (isa<FunctionDecl>(OrigDecl) || isa<VarDecl>(OrigDecl) ||
+       isa<EnumConstantDecl>(OrigDecl)) {
+     std::string Name;
+     if (ConsumerInstance->getNewName(OrigDecl, Name)) {
+-      ConsumerInstance->TheRewriter.ReplaceText(DRE->getBeginLoc(),
+-        OrigDecl->getNameAsString().size(), Name);
++      unsigned Len = OrigDecl->getNameAsString().size();
++      if (const FunctionDecl *FD = dyn_cast<FunctionDecl>(OrigDecl)) {
++        // handle user-defined literals
++        if (const IdentifierInfo *IdInfo = FD->getLiteralIdentifier()) {
++          Len = IdInfo->getLength();
++        }
++      }
++      ConsumerInstance->TheRewriter.ReplaceText(DRE->getBeginLoc(), Len, Name);
+     }
+   }
+ 
+@@ -432,11 +439,7 @@ bool RemoveNamespaceRewriteVisitor::VisitClassTemplatePartialSpecializationDecl(
+ 
+   std::string Name;
+   if (ConsumerInstance->getNewName(CXXRD, Name)) {
+-    const TypeSourceInfo *TyInfo = D->getTypeAsWritten();
+-    if (!TyInfo)
+-      return true;
+-    TypeLoc TyLoc = TyInfo->getTypeLoc();
+-    SourceLocation LocStart = TyLoc.getBeginLoc();
++    SourceLocation LocStart = D->getLocation();
+     TransAssert(LocStart.isValid() && "Invalid Location!");
+     ConsumerInstance->TheRewriter.ReplaceText(
+       LocStart, CXXRD->getNameAsString().size(), Name);
+@@ -457,8 +460,12 @@ bool RemoveNamespaceRewriteVisitor::VisitDependentTemplateSpecializationTypeLoc(
+     dyn_cast<DependentTemplateSpecializationType>(Ty);
+   TransAssert(DTST && "Bad DependentTemplateSpecializationType!");
+ 
++#if LLVM_VERSION_MAJOR >= 21
++  const IdentifierInfo *IdInfo = DTST->getDependentTemplateName().getName().getIdentifier();
++#else
+   const IdentifierInfo *IdInfo = DTST->getIdentifier();
+-  std::string IdName = IdInfo->getName();
++#endif
++  std::string IdName = IdInfo->getName().str();
+   std::string Name;
+ 
+   // FIXME:
+@@ -579,8 +586,10 @@ bool RemoveNamespaceRewriteVisitor::TraverseNestedNameSpecifierLoc(
+           ND = NAD->getNamespace()->getCanonicalDecl();
+         break;
+       }
+-      case NestedNameSpecifier::TypeSpec: // Fall-through
+-      case NestedNameSpecifier::TypeSpecWithTemplate:
++#if LLVM_VERSION_MAJOR < 21
++      case NestedNameSpecifier::TypeSpecWithTemplate: // Fall-through
++#endif
++      case NestedNameSpecifier::TypeSpec:
+         TraverseTypeLoc(Loc.getTypeLoc());
+         break;
+       default:
+@@ -786,7 +795,10 @@ void RemoveNamespace::handleOneUsingShadowDecl(const UsingShadowDecl *UD,
+     return;
+ 
+   std::string NewName;
+-  const UsingDecl *D = UD->getUsingDecl();
++  const BaseUsingDecl *BD = UD->getIntroducer();
++  const UsingDecl *D = dyn_cast<UsingDecl>(BD);
++  if (!D)
++    return;
+ 
+   NestedNameSpecifierLoc QualifierLoc = D->getQualifierLoc();
+   NestedNameSpecifier *NNS = QualifierLoc.getNestedNameSpecifier();
+@@ -929,7 +941,6 @@ void RemoveNamespace::handleOneNamedDecl(const NamedDecl *ND,
+       return;
+ 
+     std::string NewName = NamePrefix + NamespaceName;
+-    const IdentifierInfo *IdInfo = ND->getIdentifier();
+     NewName += "_";
+ 
+     if ( const TemplateDecl *TD = dyn_cast<TemplateDecl>(ND) ) {
+@@ -946,8 +957,25 @@ void RemoveNamespace::handleOneNamedDecl(const NamedDecl *ND,
+         return;
+     }
+ 
++    const IdentifierInfo *IdInfo = ND->getIdentifier();
++    bool IsUserLiteral = false;
++    if (!IdInfo) {
++      const FunctionDecl *FD = cast<FunctionDecl>(ND);
++      IdInfo = FD->getLiteralIdentifier();
++      if (IdInfo)
++        IsUserLiteral = true;
++    }
++
+     TransAssert(IdInfo && "Invalid IdentifierInfo!");
+     NewName += IdInfo->getName();
++    // Make sure we have valid suffix for user literals
++#if LLVM_VERSION_MAJOR >= 19
++    if (IsUserLiteral && IdInfo->getName().starts_with("_")) {
++#else
++    if (IsUserLiteral && IdInfo->getName().startswith("_")) {
++#endif
++      NewName = "_" + NewName;
++    }
+     NamedDeclToNewName[ND] = NewName;
+   }
+ }
+diff --git a/clang_delta/RemoveNestedFunction.cpp b/clang_delta/RemoveNestedFunction.cpp
+index 1c47492..29d8c89 100644
+--- a/clang_delta/RemoveNestedFunction.cpp
++++ b/clang_delta/RemoveNestedFunction.cpp
+@@ -183,19 +183,20 @@ void RemoveNestedFunction::getVarStrForTemplateSpecialization(
+        std::string &VarStr,
+        const TemplateSpecializationType *TST)
+ {
+-  unsigned NumArgs = TST->getNumArgs();
++  unsigned NumArgs = TST->template_arguments().size();
+   if (NumArgs == 0) {
+     return;
+   }
+ 
+   std::string ArgStr;
+   llvm::raw_string_ostream Stream(ArgStr);
+-  TST->getArg(0).print(Context->getPrintingPolicy(), Stream);
++  TST->template_arguments()[0].print(Context->getPrintingPolicy(), Stream,
++                       /*IncludeType*/ true);
+ 
+   for (unsigned I = 1; I < NumArgs; ++I) {
+-    const TemplateArgument &Arg = TST->getArg(I);
++    const TemplateArgument &Arg = TST->template_arguments()[I];
+     Stream << ", ";
+-    Arg.print(Context->getPrintingPolicy(), Stream);
++    Arg.print(Context->getPrintingPolicy(), Stream, /*IncludeType*/ true);
+   }
+   size_t BeginPos = VarStr.find_first_of('<');
+   size_t EndPos = VarStr.find_last_of('>');
+diff --git a/clang_delta/RemoveUnusedFunction.cpp b/clang_delta/RemoveUnusedFunction.cpp
+index 1320438..1a27e80 100644
+--- a/clang_delta/RemoveUnusedFunction.cpp
++++ b/clang_delta/RemoveUnusedFunction.cpp
+@@ -215,11 +215,23 @@ bool RUFAnalysisVisitor::VisitFunctionDecl(FunctionDecl *FD)
+       FD->getDependentSpecializationInfo();
+     // don't need to track all specs, just associate FD with one
+     // of those
++    const FunctionDecl *Member = nullptr;
++
++#if LLVM_VERSION_MAJOR >= 18
++    ArrayRef<FunctionTemplateDecl *> members = Info->getCandidates();
++    if (!members.empty()) {
++      Member = members[0]->getTemplatedDecl();
++    }
++#else
+     if (Info->getNumTemplates() > 0) {
+-      const FunctionDecl *Member =
++      Member =
+         Info->getTemplate(0)->getTemplatedDecl();
+-      ConsumerInstance->addOneMemberSpecialization(FD, Member);
+     }
++#endif
++
++    if (Member != nullptr)
++      ConsumerInstance->addOneMemberSpecialization(FD, Member);
++
+     return true;
+   }
+ 
+@@ -242,7 +254,11 @@ bool RUFAnalysisVisitor::VisitFunctionDecl(FunctionDecl *FD)
+ 
+   if (FD->isReferenced() ||
+       FD->isMain() ||
++#if LLVM_VERSION_MAJOR >= 21
++      FD->hasAttr<DeviceKernelAttr>() ||
++#else
+       FD->hasAttr<OpenCLKernelAttr>() ||
++#endif
+       ConsumerInstance->hasReferencedSpecialization(CanonicalFD) ||
+       ConsumerInstance->isInlinedSystemFunction(CanonicalFD) ||
+       ConsumerInstance->isInReferencedSet(CanonicalFD) ||
+@@ -890,11 +906,21 @@ void RemoveUnusedFunction::handleOneFunctionDecl(const FunctionDecl *TheFD)
+       TheFD->getDependentSpecializationInfo();
+     // don't need to track all specs, just associate FD with one
+     // of those
++    const FunctionDecl *Member = nullptr;
++
++#if LLVM_VERSION_MAJOR >= 18
++    ArrayRef<FunctionTemplateDecl *> members = Info->getCandidates();
++    if (!members.empty()) {
++      Member = members[0]->getTemplatedDecl();
++    }
++#else
+     if (Info->getNumTemplates() > 0) {
+-      const FunctionDecl *Member =
+-        Info->getTemplate(0)->getTemplatedDecl();
+-      createFuncToExplicitSpecs(Member);
++      Member = Info->getTemplate(0)->getTemplatedDecl();
+     }
++#endif
++
++    if (Member != nullptr)
++      createFuncToExplicitSpecs(Member);
+     return;
+   }
+ 
+diff --git a/clang_delta/RemoveUnusedStructField.cpp b/clang_delta/RemoveUnusedStructField.cpp
+index 44b596f..9ee2796 100644
+--- a/clang_delta/RemoveUnusedStructField.cpp
++++ b/clang_delta/RemoveUnusedStructField.cpp
+@@ -247,7 +247,11 @@ const Expr *RemoveUnusedStructField::getInitExprFromDesignatedInitExpr(
+       }
+       else {
+         const DesignatedInitExpr::Designator *DS = DIE->getDesignator(0);
++#if LLVM_VERSION_MAJOR >= 17
++        const FieldDecl *CurrFD = DS->getFieldDecl();
++#else
+         const FieldDecl *CurrFD = DS->getField();
++#endif
+         if ((CurrFD && FD == CurrFD) ||
+             (CurrFD == NULL && DS->getFieldName() == FD->getIdentifier())) {
+           IsFirstField = (I == 0);
+diff --git a/clang_delta/RenameCXXMethod.cpp b/clang_delta/RenameCXXMethod.cpp
+index 4265acf..a08133d 100644
+--- a/clang_delta/RenameCXXMethod.cpp
++++ b/clang_delta/RenameCXXMethod.cpp
+@@ -426,7 +426,11 @@ bool RenameCXXMethod::isValidName(const StringRef &Name)
+ {
+   size_t PrefixLen = MethodNamePrefix.length();
+   StringRef NamePrefix = Name.substr(0, PrefixLen);
++#if LLVM_VERSION_MAJOR >= 19
++  if (NamePrefix != MethodNamePrefix)
++#else
+   if (!NamePrefix.equals(MethodNamePrefix))
++#endif
+     return false;
+   llvm::APInt Num;
+   return !Name.drop_front(PrefixLen).getAsInteger(10, Num);
+diff --git a/clang_delta/RenameFun.cpp b/clang_delta/RenameFun.cpp
+index 758cdda..c1852b9 100644
+--- a/clang_delta/RenameFun.cpp
++++ b/clang_delta/RenameFun.cpp
+@@ -256,7 +256,11 @@ void RenameFun::addFun(const FunctionDecl *FD)
+ {
+   std::string Name = FD->getNameAsString();
+   // Skip special functions
++#if LLVM_VERSION_MAJOR >= 21
++  if (isSpecialFun(Name) || FD->hasAttr<DeviceKernelAttr>())
++#else
+   if (isSpecialFun(Name) || FD->hasAttr<OpenCLKernelAttr>())
++#endif
+     FunToNameMap[FD] = Name;
+ 
+   if (FunToNameMap.find(FD) != FunToNameMap.end())
+diff --git a/clang_delta/ReplaceDependentName.cpp b/clang_delta/ReplaceDependentName.cpp
+index a313624..2c70b5b 100644
+--- a/clang_delta/ReplaceDependentName.cpp
++++ b/clang_delta/ReplaceDependentName.cpp
+@@ -120,8 +120,14 @@ void ReplaceDependentName::handleOneElaboratedTypeLoc(
+     return;
+ 
+   const ElaboratedType *ET = TLoc.getTypePtr();
++
++#if LLVM_VERSION_MAJOR >= 18
++  if ((ET->getKeyword() != ElaboratedTypeKeyword::Typename) && (ET->getKeyword() != ElaboratedTypeKeyword::None))
++    return;
++#else
+   if ((ET->getKeyword() != ETK_Typename) && (ET->getKeyword() != ETK_None))
+     return;
++#endif
+ 
+   if (TLoc.getQualifierLoc().getBeginLoc().isInvalid())
+     return;
+@@ -155,8 +161,14 @@ void ReplaceDependentName::handleOneDependentNameTypeLoc(
+   const DependentNameType *DNT = 
+     dyn_cast<DependentNameType>(TLoc.getTypePtr());
+   TransAssert(DNT && "NULL DependentNameType!");
++
++#if LLVM_VERSION_MAJOR >= 18
++  if (DNT->getKeyword() != ElaboratedTypeKeyword::Typename)
++    return;
++#else
+   if (DNT->getKeyword() != ETK_Typename)
+     return;
++#endif
+ 
+   std::string Str = "";
+   bool Typename = false;
+diff --git a/clang_delta/ReplaceDependentTypedef.cpp b/clang_delta/ReplaceDependentTypedef.cpp
+index 4e6f3e0..148998e 100644
+--- a/clang_delta/ReplaceDependentTypedef.cpp
++++ b/clang_delta/ReplaceDependentTypedef.cpp
+@@ -114,7 +114,12 @@ bool ReplaceDependentTypedef::isValidType(const QualType &QT)
+   case Type::Elaborated: {
+     const ElaboratedType *ETy = dyn_cast<ElaboratedType>(Ty);
+     ElaboratedTypeKeyword Keyword = ETy->getKeyword();
++
++#if LLVM_VERSION_MAJOR >= 18
++    return ((Keyword == ElaboratedTypeKeyword::Typename) || (Keyword == ElaboratedTypeKeyword::None));
++#else
+     return ((Keyword == ETK_Typename) || (Keyword == ETK_None));
++#endif
+   }
+   
+   default:
+diff --git a/clang_delta/RewriteUtils.cpp b/clang_delta/RewriteUtils.cpp
+index 9f74571..1052a2b 100644
+--- a/clang_delta/RewriteUtils.cpp
++++ b/clang_delta/RewriteUtils.cpp
+@@ -537,7 +537,7 @@ bool RewriteUtils::removeVarFromDeclStmt(DeclStmt *DS,
+   // in this case, struct S0 is implicitly declared
+   if (PrevDecl) {
+     if ( RecordDecl *RD = dyn_cast<RecordDecl>(PrevDecl) ) {
+-      DeclGroup DGroup = DS->getDeclGroup().getDeclGroup();
++      const DeclGroup &DGroup = DS->getDeclGroup().getDeclGroup();
+       IsFirstDecl = true;
+       if ((!RD->getDefinition() || RD->getNameAsString() == "") &&
+           DGroup.size() == 2) {
+@@ -718,8 +718,8 @@ std::string RewriteUtils::getStmtIndentString(Stmt *S,
+   StringRef MB = SrcManager->getBufferData(FID);
+  
+   unsigned lineNo = SrcManager->getLineNumber(FID, StartOffset) - 1;
+-  const SrcMgr::ContentCache *
+-      Content = SrcManager->getSLocEntry(FID).getFile().getContentCache();
++  const SrcMgr::ContentCache *Content =
++    &SrcManager->getSLocEntry(FID).getFile().getContentCache();
+   unsigned lineOffs = Content->SourceLineCache[lineNo];
+  
+   // Find the whitespace at the start of the line.
+@@ -730,7 +730,7 @@ std::string RewriteUtils::getStmtIndentString(Stmt *S,
+     ++I;
+   indentSpace = MB.substr(lineOffs, I-lineOffs);
+ 
+-  return indentSpace;
++  return indentSpace.str();
+ }
+ 
+ bool RewriteUtils::addLocalVarToFunc(const std::string &VarStr,
+@@ -955,6 +955,25 @@ bool RewriteUtils::replaceFunctionDeclName(const FunctionDecl *FD,
+   // applying getNameAsString() on SomeClass() gives us SomeClass<T>.
+ 
+   DeclarationNameInfo NameInfo = FD->getNameInfo();
++  if (const IdentifierInfo *IdInfo = FD->getLiteralIdentifier()) {
++    SourceLocation OpLoc = NameInfo.getBeginLoc();
++    const char *OpStartBuf = SrcManager->getCharacterData(OpLoc);
++
++    // skip string operator
++    std::string TmpStr(OpStartBuf,
++                       TheRewriter->getRangeSize(NameInfo.getSourceRange()));
++    std::string OperatorStr = "operator";
++    size_t Pos = TmpStr.find(OperatorStr);
++    TransAssert(Pos != std::string::npos && "cannot find operator!");
++
++    size_t OldNamePos =
++      TmpStr.find(IdInfo->getNameStart(), Pos, IdInfo->getLength());
++    TransAssert(OldNamePos != std::string::npos && "cannot find old name!");
++
++    SourceLocation NewStartLoc = OpLoc.getLocWithOffset(OldNamePos);
++    return !TheRewriter->ReplaceText(NewStartLoc, IdInfo->getLength(), NameStr);
++  }
++
+   DeclarationName DeclName = NameInfo.getName();
+   DeclarationName::NameKind K = DeclName.getNameKind();
+   TransAssert((K != DeclarationName::CXXDestructorName) &&
+diff --git a/clang_delta/SimpleInliner.cpp b/clang_delta/SimpleInliner.cpp
+index 8dfd72e..d520e1e 100644
+--- a/clang_delta/SimpleInliner.cpp
++++ b/clang_delta/SimpleInliner.cpp
+@@ -18,7 +18,9 @@
+ 
+ #include "clang/AST/RecursiveASTVisitor.h"
+ #include "clang/AST/ASTContext.h"
++#include "clang/AST/Mangle.h"
+ #include "clang/Basic/SourceManager.h"
++#include "clang/Basic/TargetInfo.h"
+ 
+ #include "TransformationManager.h"
+ #include "CommonStatementVisitor.h"
+@@ -218,6 +220,9 @@ bool SimpleInlinerFunctionStmtVisitor::VisitFunctionDecl(FunctionDecl *FD)
+   ConsumerInstance->CollectionVisitor->setNumStmts(0);
+   ConsumerInstance->CollectionVisitor->TraverseDecl(FD);
+ 
++  ConsumerInstance->
++    MangledNameToFuncDeclMap[ConsumerInstance->getMangledName(FD)] = FD;
++
+   if (!FD->isVariadic()) {
+     ConsumerInstance->FunctionDeclNumStmts[FD->getCanonicalDecl()] =
+       ConsumerInstance->CollectionVisitor->getNumStmts();
+@@ -245,6 +250,12 @@ void SimpleInliner::Initialize(ASTContext &context)
+   FunctionVisitor = new SimpleInlinerFunctionVisitor(this);
+   FunctionStmtVisitor = new SimpleInlinerFunctionStmtVisitor(this);
+   StmtVisitor = new SimpleInlinerStmtVisitor(this);
++  if (context.getTargetInfo().getTriple().isOSWindows()) {
++    MangleCtx =
++      MicrosoftMangleContext::create(context, context.getDiagnostics());
++  } else {
++    MangleCtx = ItaniumMangleContext::create(context, context.getDiagnostics());
++  }
+ }
+ 
+ bool SimpleInliner::HandleTopLevelDecl(DeclGroupRef D)
+@@ -274,7 +285,11 @@ void SimpleInliner::HandleTranslationUnit(ASTContext &Ctx)
+   NameQueryWrap->TraverseDecl(Ctx.getTranslationUnitDecl());
+   NamePostfix = NameQueryWrap->getMaxNamePostfix() + 1;
+ 
+-  FunctionVisitor->TraverseDecl(CurrentFD);
++  if (FunctionDecl *AliaseeFD = getAliaseeFunctionDecl(CurrentFD)) {
++    FunctionVisitor->TraverseDecl(AliaseeFD);
++  } else {
++    FunctionVisitor->TraverseDecl(CurrentFD);
++  }
+   StmtVisitor->TraverseDecl(TheCaller);
+ 
+   TransAssert(TheStmt && "NULL TheStmt!");
+@@ -285,6 +300,17 @@ void SimpleInliner::HandleTranslationUnit(ASTContext &Ctx)
+     TransError = TransInternalError;
+ }
+ 
++std::string SimpleInliner::getMangledName(FunctionDecl *FD) {
++  if (TransformationManager::isCLangOpt()) {
++    return FD->getNameAsString();
++  } else {
++    std::string S;
++    llvm::raw_string_ostream Stream(S);
++    MangleCtx->mangleName(FD, Stream);
++    return Stream.str();
++  }
++}
++
+ bool SimpleInliner::isValidArgExpr(const Expr *E)
+ {
+   TransAssert(E && "NULL Expr!");
+@@ -337,6 +363,12 @@ void SimpleInliner::getValidFunctionDecls(void)
+   for (FunctionDeclToNumStmtsMap::iterator I = FunctionDeclNumStmts.begin(),
+        E = FunctionDeclNumStmts.end(); I != E; ++I) {
+     FunctionDecl *FD = (*I).first;
++    if (FD->hasDefiningAttr()) {
++      // skip bad alias
++      if (!getAliaseeFunctionDecl(FD)) {
++        continue;
++      }
++    }
+     unsigned int NumStmts = (*I).second;
+     unsigned int NumCalls = FunctionDeclNumCalls[FD];
+ 
+@@ -495,9 +527,29 @@ void SimpleInliner::sortReturnStmtsByOffs(const char *StartBuf,
+   }
+ }
+ 
++FunctionDecl *SimpleInliner::getAliaseeFunctionDecl(FunctionDecl *FD) {
++  if (const Attr *A = FD->getDefiningAttr()) {
++    const AliasAttr *Alias = cast<AliasAttr>(A);
++    llvm::StringRef Aliasee = Alias->getAliasee();
++    auto I = MangledNameToFuncDeclMap.find(Aliasee.str());
++    if (I == MangledNameToFuncDeclMap.end())
++      return nullptr;
++    else
++      return I->second;
++  } else {
++    return FD;
++  }
++}
++
+ void SimpleInliner::copyFunctionBody(void)
+ {
+-  Stmt *Body = CurrentFD->getBody();
++  Stmt *Body;
++  FunctionDecl *AliaseeFD = getAliaseeFunctionDecl(CurrentFD);
++  if (AliaseeFD) {
++    Body = AliaseeFD->getBody();
++  } else {
++    Body = CurrentFD->getBody();
++  }
+   TransAssert(Body && "NULL Body!");
+ 
+   std::string FuncBodyStr("");
+diff --git a/clang_delta/SimpleInliner.h b/clang_delta/SimpleInliner.h
+index 221dfcf..f52d7d5 100644
+--- a/clang_delta/SimpleInliner.h
++++ b/clang_delta/SimpleInliner.h
+@@ -25,6 +25,7 @@ namespace clang {
+   class FunctionDecl;
+   class CallExpr;
+   class DeclRefExpr;
++  class MangleContext;
+   class ReturnStmt;
+   class Expr;
+   class Stmt;
+@@ -50,6 +51,7 @@ public:
+       FunctionStmtVisitor(NULL),
+       StmtVisitor(NULL),
+       NameQueryWrap(NULL),
++      MangleCtx(NULL),
+       TheCallExpr(NULL),
+       TheCaller(NULL),
+       CurrentFD(NULL),
+@@ -85,6 +87,10 @@ private:
+ 
+   void doAnalysis(void);
+ 
++  std::string getMangledName(clang::FunctionDecl *FD);
++
++  clang::FunctionDecl *getAliaseeFunctionDecl(clang::FunctionDecl *FD);
++
+   bool isValidArgExpr(const clang::Expr *E);
+ 
+   bool hasValidArgExprs(const clang::CallExpr *CE);
+@@ -124,6 +130,8 @@ private:
+ 
+   llvm::SmallVector<std::string, 4> ParmsWithNameClash;
+ 
++  std::map<std::string, clang::FunctionDecl *> MangledNameToFuncDeclMap;
++
+   ReturnStmtsVector ReturnStmts;
+ 
+   ParmRefsVector ParmRefs;
+@@ -138,6 +146,8 @@ private:
+ 
+   TransNameQueryWrap *NameQueryWrap;
+ 
++  clang::MangleContext *MangleCtx;
++
+   clang::CallExpr *TheCallExpr;
+ 
+   clang::FunctionDecl *TheCaller;
+diff --git a/clang_delta/TemplateArgToInt.cpp b/clang_delta/TemplateArgToInt.cpp
+index 4b5157d..efe25dc 100644
+--- a/clang_delta/TemplateArgToInt.cpp
++++ b/clang_delta/TemplateArgToInt.cpp
+@@ -357,8 +357,7 @@ void TemplateArgToInt::handleOneType(const Type *Ty)
+   if (!SubstType)
+     return;
+ 
+-  const TemplateTypeParmType *ParmType = SubstType->getReplacedParameter();
+-  TemplateTypeParmDecl *ParmDecl = ParmType->getDecl();
++  const TemplateTypeParmDecl *ParmDecl = SubstType->getReplacedParameter();
+   TransAssert(ParmDecl && "Invalid ParmDecl!");
+   const TemplateDecl *TmplD = ParamToTemplateDecl[ParmDecl];
+   if (TmplD == NULL) {
+@@ -373,7 +372,7 @@ void TemplateArgToInt::handleOneType(const Type *Ty)
+   TemplateParameterIdxSet *InvalidIdx = 
+     DeclToParamIdx[dyn_cast<TemplateDecl>(TmplD->getCanonicalDecl())];
+   TransAssert(InvalidIdx && "NULL InvalidIdx!");
+-  InvalidIdx->insert(ParmType->getIndex());
++  InvalidIdx->insert(ParmDecl->getIndex());
+ }
+ 
+ TemplateArgToInt::~TemplateArgToInt()
+diff --git a/clang_delta/TemplateNonTypeArgToInt.cpp b/clang_delta/TemplateNonTypeArgToInt.cpp
+index 87e6007..ec951d2 100644
+--- a/clang_delta/TemplateNonTypeArgToInt.cpp
++++ b/clang_delta/TemplateNonTypeArgToInt.cpp
+@@ -167,7 +167,9 @@ void TemplateNonTypeArgToInt::handleOneTemplateArgumentLoc(
+     if (!TheExpr->isValueDependent() &&
+         TheExpr->EvaluateAsInt(Result, *Context)) {
+       llvm::APSInt IVal = Result.Val.getInt();
+-      IntString = IVal.toString(10);
++      llvm::SmallString<8> TmpStr;
++      IVal.toString(TmpStr, 10);
++      IntString = TmpStr.str().str();
+     }
+   }
+ }
+diff --git a/clang_delta/Transformation.cpp b/clang_delta/Transformation.cpp
+index ef48ec0..14ff634 100644
+--- a/clang_delta/Transformation.cpp
++++ b/clang_delta/Transformation.cpp
+@@ -95,7 +95,7 @@ void Transformation::Initialize(ASTContext &context)
+ void Transformation::outputTransformedSource(llvm::raw_ostream &OutStream)
+ {
+   FileID MainFileID = SrcManager->getMainFileID();
+-  const RewriteBuffer *RWBuf = TheRewriter.getRewriteBufferFor(MainFileID);
++  const llvm::RewriteBuffer *RWBuf = TheRewriter.getRewriteBufferFor(MainFileID);
+ 
+   // RWBuf is non-empty upon any rewrites
+   TransAssert(RWBuf && "Empty RewriteBuffer!");
+@@ -106,7 +106,7 @@ void Transformation::outputTransformedSource(llvm::raw_ostream &OutStream)
+ void Transformation::outputOriginalSource(llvm::raw_ostream &OutStream)
+ {
+   FileID MainFileID = SrcManager->getMainFileID();
+-  const llvm::MemoryBuffer *MainBuf = SrcManager->getBuffer(MainFileID);
++  auto MainBuf = SrcManager->getBufferOrNone(MainFileID);
+   TransAssert(MainBuf && "Empty MainBuf!");
+   OutStream << MainBuf->getBufferStart();
+   OutStream.flush();
+@@ -357,7 +357,7 @@ unsigned int Transformation::getConstArraySize(
+   llvm::SmallString<8> IntStr;
+   Result.toStringUnsigned(IntStr);
+ 
+-  std::stringstream TmpSS(IntStr.str());
++  std::stringstream TmpSS(IntStr.str().str());
+ 
+   if (!(TmpSS >> Sz)) {
+     TransAssert(0 && "Non-integer value!");
+@@ -395,8 +395,9 @@ const Expr *Transformation::getBaseExprAndIdxs(const Expr *E,
+       // If we cannot have an integeral index, use 0.
+       if (IdxE && IdxE->EvaluateAsInt(Result, *Context)) {
+         llvm::APSInt IVal = Result.Val.getInt();
+-        std::string IntStr = IVal.toString(10);
+-        std::stringstream TmpSS(IntStr);
++        llvm::SmallString<8> IntStr;
++        IVal.toString(IntStr, 10);
++        std::stringstream TmpSS(IntStr.str().str());
+         if (!(TmpSS >> Idx))
+           TransAssert(0 && "Non-integer value!");
+       }
+@@ -632,8 +633,10 @@ const DeclContext *Transformation::getDeclContextFromSpecifier(
+         const NamespaceAliasDecl *NAD = NNS->getAsNamespaceAlias();
+         return NAD->getNamespace()->getCanonicalDecl();
+       }
+-      case NestedNameSpecifier::TypeSpec: // Fall-through
+-      case NestedNameSpecifier::TypeSpecWithTemplate: {
++#if LLVM_VERSION_MAJOR < 21
++      case NestedNameSpecifier::TypeSpecWithTemplate: // Fall-through
++#endif
++      case NestedNameSpecifier::TypeSpec: {
+         const Type *Ty = NNS->getAsType();
+         if (const RecordType *RT = Ty->getAs<RecordType>())
+           return RT->getDecl();
+@@ -804,7 +807,7 @@ const CXXRecordDecl *Transformation::getBaseDeclFromType(const Type *Ty)
+ 
+   case Type::TypeOf: {
+     return getBaseDeclFromType(
+-      dyn_cast<TypeOfType>(Ty)->getUnderlyingType().getTypePtr());
++      dyn_cast<TypeOfType>(Ty)->getUnmodifiedType().getTypePtr());
+   }
+ 
+   default:
+@@ -873,8 +876,7 @@ bool Transformation::isBeforeColonColon(TypeLoc &Loc)
+ }
+ 
+ bool Transformation::replaceDependentNameString(const Type *Ty,
+-                                                const TemplateArgument *Args,
+-                                                unsigned NumArgs,
++                                                ArrayRef<TemplateArgument> Args,
+                                                 std::string &Str,
+                                                 bool &Typename)
+ {
+@@ -898,7 +900,7 @@ bool Transformation::replaceDependentNameString(const Type *Ty,
+     return false;
+ 
+   unsigned Idx = ParmTy->getIndex();
+-  TransAssert((Idx < NumArgs) && "Bad Parm Index!");
++  TransAssert((Idx < Args.size()) && "Bad Parm Index!");
+   const TemplateArgument Arg = Args[Idx];
+   if (Arg.getKind() != TemplateArgument::Type)
+     return false;
+@@ -912,13 +914,12 @@ bool Transformation::replaceDependentNameString(const Type *Ty,
+ 
+ bool Transformation::getTemplateTypeParmString(
+        const TemplateTypeParmType *ParmTy,
+-       const TemplateArgument *Args,
+-       unsigned NumArgs,
++       ArrayRef<TemplateArgument> Args,
+        std::string &Str)
+ {
+   unsigned Idx = ParmTy->getIndex();
+   // we could have default template args, skip this case for now
+-  if (Idx >= NumArgs)
++  if (Idx >= Args.size())
+     return false;
+   const TemplateArgument Arg = Args[Idx];
+   if (Arg.getKind() != TemplateArgument::Type)
+@@ -930,8 +931,7 @@ bool Transformation::getTemplateTypeParmString(
+ 
+ bool Transformation::getTypedefString(const StringRef &Name,
+                                       const CXXRecordDecl *CXXRD,
+-                                      const TemplateArgument *Args,
+-                                      unsigned NumArgs,
++                                      ArrayRef<TemplateArgument> Args,
+                                       std::string &Str,
+                                       bool &Typename)
+ {
+@@ -945,12 +945,12 @@ bool Transformation::getTypedefString(const StringRef &Name,
+     Type::TypeClass TC = UnderlyingTy->getTypeClass();
+     if (TC == Type::DependentName) {
+       if (replaceDependentNameString(UnderlyingTy, Args,
+-                                     NumArgs, Str, Typename))
++                                     Str, Typename))
+         return true;
+     }
+     else if (const TemplateTypeParmType *ParmTy =
+              UnderlyingTy->getAs<TemplateTypeParmType>()) {
+-      if (getTemplateTypeParmString(ParmTy, Args, NumArgs, Str))
++      if (getTemplateTypeParmString(ParmTy, Args, Str))
+         return true;
+     }
+   }
+@@ -967,7 +967,7 @@ bool Transformation::getTypedefString(const StringRef &Name,
+     const CXXRecordDecl *BaseDef = Base->getDefinition();
+     if (!BaseDef)
+       continue;
+-    if (getTypedefString(Name, BaseDef, Args, NumArgs, Str, Typename))
++    if (getTypedefString(Name, BaseDef, Args, Str, Typename))
+       return true;
+   }
+ 
+@@ -995,15 +995,13 @@ bool Transformation::getDependentNameTypeString(
+   if (!BaseDef)
+     return false;
+ 
+-  unsigned NumArgs = 0;
+-  const TemplateArgument *Args = NULL;
++  ArrayRef<TemplateArgument> Args;
+   if (const TemplateSpecializationType *TST =
+       Ty->getAs<TemplateSpecializationType>()) {
+-    NumArgs = TST->getNumArgs();
+-    Args = TST->getArgs();
++    Args = TST->template_arguments();
+   }
+   return getTypedefString(IdInfo->getName(),
+-           BaseDef, Args, NumArgs, Str, Typename);
++           BaseDef, Args, Str, Typename);
+ }
+ 
+ bool Transformation::getTypeString(const QualType &QT,
+diff --git a/clang_delta/Transformation.h b/clang_delta/Transformation.h
+index 537aab5..a289f9a 100644
+--- a/clang_delta/Transformation.h
++++ b/clang_delta/Transformation.h
+@@ -271,8 +271,7 @@ protected:
+ 
+   bool getTypedefString(const llvm::StringRef &Name,
+                         const clang::CXXRecordDecl *CXXRD,
+-                        const clang::TemplateArgument *Args,
+-                        unsigned NumArgs,
++                        const llvm::ArrayRef<clang::TemplateArgument> Args,
+                         std::string &Str,
+                         bool &Typename);
+ 
+@@ -281,14 +280,12 @@ protected:
+                                   bool &Typename);
+ 
+   bool replaceDependentNameString(const clang::Type *Ty,
+-                                  const clang::TemplateArgument *Args,
+-                                  unsigned NumArgs,
++                                  const llvm::ArrayRef<clang::TemplateArgument> Args,
+                                   std::string &Str,
+                                   bool &Typename);
+ 
+   bool getTemplateTypeParmString(const clang::TemplateTypeParmType *ParmTy,
+-                                const clang::TemplateArgument *Args,
+-                                unsigned NumArgs,
++                                const llvm::ArrayRef<clang::TemplateArgument> Args,
+                                 std::string &Str);
+ 
+   unsigned getNumExplicitDecls(const clang::CXXRecordDecl *CXXRD);
+diff --git a/clang_delta/TransformationManager.cpp b/clang_delta/TransformationManager.cpp
+index ca2f2b4..75ca79d 100644
+--- a/clang_delta/TransformationManager.cpp
++++ b/clang_delta/TransformationManager.cpp
+@@ -16,11 +16,15 @@
+ 
+ #include <sstream>
+ 
++#include "clang/Basic/Builtins.h"
+ #include "clang/Basic/Diagnostic.h"
++#include "clang/Basic/FileManager.h"
+ #include "clang/Basic/TargetInfo.h"
+ #include "clang/Lex/Preprocessor.h"
++#include "clang/Lex/PreprocessorOptions.h"
+ #include "clang/Frontend/CompilerInstance.h"
+ #include "clang/Parse/ParseAST.h"
++#include "llvm/Support/VirtualFileSystem.h" // For llvm::vfs::get  GlobalVirtualFileSystem()
+ 
+ #include "Transformation.h"
+ 
+@@ -87,8 +91,14 @@ bool TransformationManager::initializeCompilerInstance(std::string &ErrorMsg)
+ 
+   ClangInstance = new CompilerInstance();
+   assert(ClangInstance);
+-  
++
++#if LLVM_VERSION_MAJOR >= 20
++  // Get the global virtual file system
++  auto VFS = llvm::vfs::getRealFileSystem();
++  ClangInstance->createDiagnostics(*VFS);
++#else
+   ClangInstance->createDiagnostics();
++#endif
+ 
+   TargetOptions &TargetOpts = ClangInstance->getTargetOpts();
+   PreprocessorOptions &PPOpts = ClangInstance->getPreprocessorOpts();
+@@ -101,16 +111,16 @@ bool TransformationManager::initializeCompilerInstance(std::string &ErrorMsg)
+   CompilerInvocation &Invocation = ClangInstance->getInvocation();
+   InputKind IK = FrontendOptions::getInputKindForExtension(
+         StringRef(SrcFileName).rsplit('.').second);
+-  if (IK.getLanguage() == InputKind::C) {
+-    Invocation.setLangDefaults(ClangInstance->getLangOpts(), InputKind::C, T, PPOpts);
++  if (IK.getLanguage() == Language::C) {
++    ClangInstance->getLangOpts().setLangDefaults(ClangInstance->getLangOpts(), Language::C, T, PPOpts.Includes);
+   }
+-  else if (IK.getLanguage() == InputKind::CXX) {
++  else if (IK.getLanguage() == Language::CXX) {
+     // ISSUE: it might cause some problems when building AST
+     // for a function which has a non-declared callee, e.g.,
+     // It results an empty AST for the caller.
+-    Invocation.setLangDefaults(ClangInstance->getLangOpts(), InputKind::CXX, T, PPOpts);
++    ClangInstance->getLangOpts().setLangDefaults(ClangInstance->getLangOpts(), Language::CXX, T, PPOpts.Includes);
+   }
+-  else if(IK.getLanguage() == InputKind::OpenCL) {
++  else if(IK.getLanguage() == Language::OpenCL) {
+     //Commandline parameters
+     std::vector<const char*> Args;
+     Args.push_back("-x");
+@@ -122,7 +132,7 @@ bool TransformationManager::initializeCompilerInstance(std::string &ErrorMsg)
+     ClangInstance->createFileManager();
+ 
+     if(CLCPath != NULL && ClangInstance->hasFileManager() &&
+-       ClangInstance->getFileManager().getDirectory(CLCPath, false) != NULL) {
++       ClangInstance->getFileManager().getOptionalDirectoryRef(CLCPath, false)) {
+         Args.push_back("-I");
+         Args.push_back(CLCPath);
+     }
+@@ -132,10 +142,10 @@ bool TransformationManager::initializeCompilerInstance(std::string &ErrorMsg)
+     Args.push_back("-fno-builtin");
+ 
+     CompilerInvocation::CreateFromArgs(Invocation,
+-                                       &Args[0], &Args[0] + Args.size(),
++		                       ArrayRef<const char*>(&Args[0], &Args[0] + Args.size()),
+                                        ClangInstance->getDiagnostics());
+-    Invocation.setLangDefaults(ClangInstance->getLangOpts(),
+-                               InputKind::OpenCL, T, PPOpts);
++    ClangInstance->getLangOpts().setLangDefaults(ClangInstance->getLangOpts(),
++                                                 Language::OpenCL, T, PPOpts.Includes);
+   }
+   else {
+     ErrorMsg = "Unsupported file type!";
+@@ -143,8 +153,13 @@ bool TransformationManager::initializeCompilerInstance(std::string &ErrorMsg)
+   }
+ 
+   TargetInfo *Target = 
++#if LLVM_VERSION_MAJOR >= 21
++    TargetInfo::CreateTargetInfo(ClangInstance->getDiagnostics(),
++                                 ClangInstance->getInvocation().getTargetOpts());
++#else
+     TargetInfo::CreateTargetInfo(ClangInstance->getDiagnostics(),
+                                  ClangInstance->getInvocation().TargetOpts);
++#endif
+   ClangInstance->setTarget(Target);
+ 
+   if (const char *env = getenv("CREDUCE_INCLUDE_PATH")) {
+diff --git a/clang_delta/tests/remove-namespace/user_literal.cc b/clang_delta/tests/remove-namespace/user_literal.cc
+new file mode 100644
+index 0000000..de96d4b
+--- /dev/null
++++ b/clang_delta/tests/remove-namespace/user_literal.cc
+@@ -0,0 +1,15 @@
++// RUN: %clang_delta --transformation=remove-namespace --counter=1 %s 2>&1 | %remove_lit_checks | FileCheck %s
++
++// CHECK-NOT: namespace
++inline namespace a {
++// CHECK: void operator"" [[NAME:.*]](unsigned long long);
++void operator""   _b(unsigned long long);
++// CHECK: void {{.*}}foo() {
++void foo() {
++// CHECK: [[NAME]];
++  1_b;
++// CHECK: }
++}
++// CHECK-NOT: }
++}
++
+diff --git a/clang_delta/tests/simple-inliner/inline10.c b/clang_delta/tests/simple-inliner/inline10.c
+new file mode 100644
+index 0000000..1077324
+--- /dev/null
++++ b/clang_delta/tests/simple-inliner/inline10.c
+@@ -0,0 +1,19 @@
++// RUN: %clang_delta --transformation=simple-inliner --counter=1 %s 2>&1 | %remove_lit_checks | FileCheck %s
++
++int c(int a) __attribute__((alias("foo")));
++void d() { c(1); }
++void f() { c(1); }
++int foo(int a) {
++  return a;
++}
++
++// CHECK: int c(int a) __attribute__((alias
++// CHECK: void d() {
++// CHECK: int [[VAR:.*]]; {int a = 1;
++// CHECK: [[VAR]] =  a;
++// CHECK: }
++// CHECK: [[VAR]]; }
++// CHECK: void f() { c(1); }
++// CHECK: int foo(int a) {
++// CHECK:   return a;
++// CHECK: }
+diff --git a/clang_delta/tests/simple-inliner/inline11.cc b/clang_delta/tests/simple-inliner/inline11.cc
+new file mode 100644
+index 0000000..499fb4e
+--- /dev/null
++++ b/clang_delta/tests/simple-inliner/inline11.cc
+@@ -0,0 +1,17 @@
++// RUN: %clang_delta --transformation=simple-inliner --counter=1 %s 2>&1 | %remove_lit_checks | FileCheck %s
++
++// CHECK-NOT: int c(int a) __attribute__((alias
++int c(int a) __attribute__((alias("_Z3fooi")));
++void d() { c(1); }
++int foo(int a) {
++  return a;
++}
++
++// CHECK: void d() {
++// CHECK: int [[VAR:.*]]; {int a = 1;
++// CHECK: [[VAR]] =  a;
++// CHECK: }
++// CHECK: [[VAR]]; }
++// CHECK: int foo(int a) {
++// CHECK:   return a;
++// CHECK: }
+diff --git a/clang_delta/tests/simple-inliner/inline9.c b/clang_delta/tests/simple-inliner/inline9.c
+new file mode 100644
+index 0000000..b8ef1f8
+--- /dev/null
++++ b/clang_delta/tests/simple-inliner/inline9.c
+@@ -0,0 +1,17 @@
++// RUN: %clang_delta --transformation=simple-inliner --counter=1 %s 2>&1 | %remove_lit_checks | FileCheck %s
++
++// CHECK-NOT: int c(int a) __attribute__((alias
++int c(int a) __attribute__((alias("foo")));
++void d() { c(1); }
++int foo(int a) {
++  return a;
++}
++
++// CHECK: void d() {
++// CHECK: int [[VAR:.*]]; {int a = 1;
++// CHECK: [[VAR]] =  a;
++// CHECK: }
++// CHECK: [[VAR]]; }
++// CHECK: int foo(int a) {
++// CHECK:   return a;
++// CHECK: }
+diff --git a/unifdef/err.h b/unifdef/err.h
+new file mode 100644
+index 0000000..c868d25
+--- /dev/null
++++ b/unifdef/err.h
+@@ -0,0 +1,75 @@
++/* z/OS compatibility shim for <err.h> (BSD err/warn family). */
++#ifndef CREDUCE_ZOS_ERR_H
++#define CREDUCE_ZOS_ERR_H
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <stdarg.h>
++#include <string.h>
++#include <errno.h>
++
++#ifndef zos_progname
++#define zos_progname "unifdef"
++#endif
++
++static void zos_vprint(const char *fmt, va_list ap, int with_errno) {
++    fflush(stdout);
++    if (zos_progname && *zos_progname) {
++        fputs(zos_progname, stderr);
++        fputs(": ", stderr);
++    }
++    if (fmt) {
++        vfprintf(stderr, fmt, ap);
++    }
++    if (with_errno) {
++        if (fmt) fputs(": ", stderr);
++        fputs(strerror(errno), stderr);
++    }
++    fputc('\n', stderr);
++}
++
++static void err(int eval, const char *fmt, ...) {
++    va_list ap; va_start(ap, fmt);
++    zos_vprint(fmt, ap, 1);
++    va_end(ap);
++    exit(eval);
++}
++
++static void errx(int eval, const char *fmt, ...) {
++    va_list ap; va_start(ap, fmt);
++    zos_vprint(fmt, ap, 0);
++    va_end(ap);
++    exit(eval);
++}
++
++static void warn(const char *fmt, ...) {
++    va_list ap; va_start(ap, fmt);
++    zos_vprint(fmt, ap, 1);
++    va_end(ap);
++}
++
++static void warnx(const char *fmt, ...) {
++    va_list ap; va_start(ap, fmt);
++    zos_vprint(fmt, ap, 0);
++    va_end(ap);
++}
++
++static void verr(int eval, const char *fmt, va_list ap) {
++    zos_vprint(fmt, ap, 1);
++    exit(eval);
++}
++
++static void verrx(int eval, const char *fmt, va_list ap) {
++    zos_vprint(fmt, ap, 0);
++    exit(eval);
++}
++
++static void vwarn(const char *fmt, va_list ap) {
++    zos_vprint(fmt, ap, 1);
++}
++
++static void vwarnx(const char *fmt, va_list ap) {
++    zos_vprint(fmt, ap, 0);
++}
++
++#endif
+diff --git a/unifdef/unifdef.h b/unifdef/unifdef.h
+index 2bfa32e..4dfdb48 100644
+--- a/unifdef/unifdef.h
++++ b/unifdef/unifdef.h
+@@ -33,6 +33,9 @@
+ #define warnx(...) do { fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } while(0)
+ #define warn warnx
+ #define vwarnx(fmt, args) do { vfprintf(stderr, fmt, args); fprintf(stderr, "\n"); } while(0)
++#elif defined(__MVS__)
++/* z/OS: no <err.h>; use the local compatibility shim. */
++#include "err.h"
+ #else
+ #include <err.h>
+ #endif
