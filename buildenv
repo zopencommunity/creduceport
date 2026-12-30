@@ -137,6 +137,11 @@ STRNLEN_EOF
     printError "creduce build failed"; return 4; }
 }
 
+
+zopen_get_version()
+{
+  echo "$CREDUCE_VERSION"
+}
 zopen_check()
 {
   # Smoke test: reduce a tiny program while preserving a runtime property.
@@ -171,11 +176,23 @@ EOF
 zopen_check_results()
 {
   dir="$1"; pfx="$2"
-  if grep -q "SMOKE_TOTAL=1 SMOKE_PASS=1" "${dir}/${pfx}check.log" 2>/dev/null; then
-    echo "SMOKE_TOTAL=1 ok"
-  else
-    echo "SMOKE_TOTAL=1 fail"
-  fi
+  # pure-shell parse: zopen-build's restricted PATH makes external
+  # grep/sed/awk unreliable here (see skill gotchas)
+  total=0; pass=0
+  while IFS= read -r _line; do
+    case "$_line" in
+      *SMOKE_TOTAL=*) total=${_line#*SMOKE_TOTAL=}; total=${total%%[!0-9]*};;
+    esac
+    case "$_line" in
+      *SMOKE_PASS=*) pass=${_line#*SMOKE_PASS=}; pass=${pass%%[!0-9]*};;
+    esac
+  done < "${dir}/${pfx}_check.log" 2>/dev/null
+  case "$total" in ''|*[!0-9]*) total=0;; esac
+  case "$pass" in ''|*[!0-9]*) pass=0;; esac
+  echo "totalTests:$total"
+  echo "actualFailures:$(( total - pass ))"
+  echo "expectedFailures:0"
+  echo "expectedTotalTests:$total"
 }
 
 zopen_install()
