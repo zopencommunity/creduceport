@@ -138,6 +138,16 @@ STRNLEN_EOF
 }
 
 
+zopen_append_to_env()
+{
+  # vendored pure-perl deps (Exporter::Lite, File::Which,
+  # Getopt::Tabular, Regexp::Common) live in lib/perl5
+  cat <<'APPENVEOF'
+PERL5LIB="${CREDUCE_HOME}/lib/perl5${PERL5LIB:+:${PERL5LIB}}"
+export PERL5LIB
+APPENVEOF
+}
+
 zopen_get_version()
 {
   echo "$CREDUCE_VERSION"
